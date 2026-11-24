@@ -1,22 +1,31 @@
 #!/usr/bin/env python3
 """
-ScanReport - Practica Nmap + Nuclei - Kali Linux (sin interaccion)
+ScanReport - Practica Nmap + Nuclei - Kali Linux
 
 Uso:
-  sudo python3 ScanReport.py --now       # ejecuta nmap + nuclei (5 plantillas) -> XML -> Groq -> PDF
+  sudo python3 ScanReport.py --now       # ejecuta nmap + nuclei contra TARGETS (definidos en el codigo)
+  sudo python3 ScanReport.py --graph     # abre la interfaz grafica para indicar los objetivos
   sudo python3 ScanReport.py --sin-pdf   # solo genera el XML unificado (nmap + nuclei)
 
-Requisito previo (una sola vez, como usuario normal):
-  nuclei -update-templates
+Formatos de objetivo admitidos (en el codigo o en la GUI):
+  IP:     10.0.205.172
+  Rango:  10.0.205.1-10.0.205.50    (tambien vale 10.0.205.1-50)
+  Red:    10.0.205.0/24
+  Varios separados por coma, espacio o salto de linea.
+
+Requisitos previos (una sola vez):
+  sudo apt install python3-tk python3-reportlab     # GUI y PDF
+  nuclei -update-templates                          # como usuario normal
 
 Flujo:
-  1. Ejecuta los 5 escaneos de nmap y el escaneo rapido de nuclei (5 plantillas).
+  1. Ejecuta los 5 escaneos de nmap y despues nuclei (por etiquetas) sobre los puertos abiertos.
   2. Unifica todo en un unico XML: ScanReport_MM-DD-YYYY_HH-MM.xml
   3. Envia el XML a Groq y genera el PDF con la respuesta (ScanReport_MM-DD-YYYY_HH-MM.pdf).
      No se genera ningun archivo TXT.
 """
 
 import argparse
+import ipaddress
 import json
 import os
 import pwd
@@ -25,6 +34,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -35,7 +45,7 @@ from xml.sax.saxutils import escape
 
 # ----------------------------- CONFIGURACION -----------------------------
 NOMBRE_HERRAMIENTA = "ScanReport"   # <-- nombre de la herramienta (prefijo de los archivos)
-TARGETS = ["10.0.205.172"]    # <-- IP(s) fijas del objetivo. Cambialas aqui.
+TARGETS = ["10.0.205.172"]    # <-- objetivos para --now: IP, rango (a-b) o red (a/24)
 
 GROQ_URL = "https://api.groq.com/openai/v1/chat/completions"
 MODELOS_GROQ_DEFECTO = [
@@ -54,11 +64,18 @@ COMANDOS = [
     ("udp",     ["-T4", "-sU", "--top-ports", "15"],  "Escaneo UDP, top 15 puertos"),
 ]
 
-# Configuracion rapida de Nuclei (5 plantillas)
-NUCLEI_CANTIDAD_PLANTILLAS = 5
-NUCLEI_TIMEOUT_EJECUCION = 120   # segundos maximos para el escaneo de nuclei
-NUCLEI_EXTRA_ARGS = ["-timeout", "1", "-retries", "0", "-rate-limit", "100",
-                     "-no-interactsh", "-duc"]  # -duc: no comprobar actualizaciones
+# Configuracion rapida de Nuclei: plantillas elegidas por etiquetas (deteccion de
+# tecnologias, malas configuraciones, exposiciones, credenciales por defecto, ssh/ftp...)
+# y lanzadas solo contra los puertos que nmap ha encontrado abiertos.
+NUCLEI_TAGS = "tech,detect,misconfig,exposure,default-login,ssh,ftp"
+NUCLEI_TIMEOUT_EJECUCION = 180   # segundos base para nuclei (+2 s por destino); si se agota,
+                                 # se conservan los hallazgos obtenidos hasta ese momento
+NUCLEI_MAX_HOSTS = 1024          # maximo de destinos para nuclei
+PUERTOS_WEB = {80, 443, 8000, 8008, 8080, 8081, 8443, 8888}
+NUCLEI_EXTRA_ARGS = ["-timeout", "3", "-retries", "0", "-rate-limit", "200", "-c", "50",
+                     "-max-host-error", "30", "-no-interactsh",
+                     "-duc",   # no comprobar actualizaciones
+                     "-nc"]    # sin colores (limpio en la GUI)
 
 PROMPT = """Analiza este XML combinado de escaneos nmap y nuclei y devuelveme \
 unicamente parrafos en espanol explicando lo que has encontrado (puertos \
@@ -71,6 +88,94 @@ XML:
 """
 # --------------------------------------------------------------------------
 
+
+# ------------------------------ OBJETIVOS ---------------------------------
+
+def _ip(texto):
+    try:
+        return ipaddress.IPv4Address(texto.strip())
+    except ValueError:
+        raise ValueError(f"IP no valida: '{texto.strip()}'")
+
+
+def parsear_entrada(texto):
+    """Interpreta una entrada (IP, rango o red).
+
+    Devuelve (lista_de_redes, es_cidr). Un rango se convierte en las redes CIDR
+    minimas que lo cubren, porque nmap no acepta 'a.b.c.d-e.f.g.h' completo.
+    """
+    t = texto.strip()
+    if "/" in t:
+        try:
+            return [ipaddress.IPv4Network(t, strict=False)], True
+        except ValueError:
+            raise ValueError(f"Red no valida: '{t}'")
+    if "-" in t:
+        ini, fin = (x.strip() for x in t.split("-", 1))
+        a = _ip(ini)
+        if fin.isdigit():  # forma corta: 10.0.0.1-50
+            fin = ".".join(ini.split(".")[:3] + [fin])
+        b = _ip(fin)
+        if int(b) < int(a):
+            raise ValueError(f"Rango invertido (el inicio es mayor que el fin): '{t}'")
+        return list(ipaddress.summarize_address_range(a, b)), False
+    return [ipaddress.IPv4Network(f"{_ip(t)}/32")], False
+
+
+def dividir_entradas(texto):
+    """Separa el texto del formulario en entradas individuales."""
+    texto = re.sub(r"\s*-\s*", "-", texto)
+    texto = re.sub(r"\s*/\s*", "/", texto)
+    return [e for e in re.split(r"[,\s;]+", texto) if e]
+
+
+class Objetivos:
+    """Conjunto de objetivos ya validados."""
+
+    def __init__(self, entradas):
+        self.texto = []
+        self._entradas = []   # (redes, es_cidr)
+        for e in entradas:
+            redes, cidr = parsear_entrada(e)
+            self.texto.append(e.strip())
+            self._entradas.append((redes, cidr))
+        if not self._entradas:
+            raise ValueError("No hay ningun objetivo.")
+
+    @property
+    def nmap(self):
+        """Argumentos de objetivo para nmap (IPs sueltas o CIDR)."""
+        salida = []
+        for redes, _ in self._entradas:
+            for r in redes:
+                salida.append(str(r.network_address) if r.prefixlen == 32 else str(r))
+        return salida
+
+    @property
+    def total(self):
+        n = 0
+        for redes, cidr in self._entradas:
+            for r in redes:
+                n += r.num_addresses
+                if cidr and r.prefixlen < 31:
+                    n -= 2   # sin direccion de red ni broadcast
+        return n
+
+    def hosts(self):
+        """Lista de IPs concretas, o None si hay demasiadas para nuclei."""
+        if self.total > NUCLEI_MAX_HOSTS:
+            return None
+        ips = []
+        for redes, cidr in self._entradas:
+            for r in redes:
+                if cidr:
+                    ips.extend(str(h) for h in r.hosts())
+                else:
+                    ips.extend(str(h) for h in r)
+        return list(dict.fromkeys(ips))   # sin duplicados, manteniendo orden
+
+
+# ------------------------------- UTILIDADES -------------------------------
 
 def usuario_real():
     """Usuario dueno del Escritorio (si se usa sudo, el que lo invoco)."""
@@ -123,6 +228,38 @@ def nombre_libre(ruta):
         if not candidato.exists():
             return candidato
         n += 1
+
+
+def ejecutar_comando(cmd, timeout=None):
+    """Ejecuta un comando enviando su salida por print() (asi llega a la terminal o a la GUI)."""
+    p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                         text=True, errors="replace", bufsize=1)
+    vencido = threading.Event()
+
+    def matar():
+        vencido.set()
+        p.kill()
+
+    temporizador = threading.Timer(timeout, matar) if timeout else None
+    if temporizador:
+        temporizador.start()
+    try:
+        for linea in p.stdout:
+            print(linea, end="", flush=True)
+        p.wait()
+    finally:
+        if temporizador:
+            temporizador.cancel()
+    if vencido.is_set():
+        raise subprocess.TimeoutExpired(cmd, timeout)
+    return p.returncode
+
+
+def comprobar_requisitos():
+    if shutil.which("nmap") is None:
+        raise RuntimeError("nmap no esta instalado: sudo apt install nmap")
+    if os.geteuid() != 0:
+        raise RuntimeError("-O y -sU necesitan root. Ejecuta con: sudo python3 ScanReport.py")
 
 
 # ------------------------------- GROQ + PDF -------------------------------
@@ -253,7 +390,7 @@ def _dibujar_pie(canvas, doc):
     canvas.restoreState()
 
 
-def texto_a_pdf(texto_ia, pdf_path, modelo_usado="Groq"):
+def texto_a_pdf(texto_ia, pdf_path, modelo_usado="Groq", objetivos=None):
     """Construye el PDF directamente con el texto devuelto por Groq."""
     from reportlab.lib import colors
     from reportlab.lib.enums import TA_LEFT
@@ -262,6 +399,8 @@ def texto_a_pdf(texto_ia, pdf_path, modelo_usado="Groq"):
     from reportlab.lib.units import cm
     from reportlab.platypus import (HRFlowable, Paragraph, SimpleDocTemplate,
                                     Spacer, Table, TableStyle)
+
+    objetivos = objetivos or TARGETS
 
     azul_oscuro = colors.HexColor("#162B4D")
     azul_acento = colors.HexColor("#2563EB")
@@ -299,7 +438,7 @@ def texto_a_pdf(texto_ia, pdf_path, modelo_usado="Groq"):
     meta_tabla = Table(
         [[
             [Paragraph("OBJETIVO(S)", st_meta_lbl),
-             Paragraph(escape(", ".join(TARGETS)), st_meta_val)],
+             Paragraph(escape(", ".join(objetivos)), st_meta_val)],
             [Paragraph("FECHA Y HORA", st_meta_lbl),
              Paragraph(escape(fecha_str), st_meta_val)],
             [Paragraph("MODELO IA", st_meta_lbl),
@@ -336,18 +475,19 @@ def texto_a_pdf(texto_ia, pdf_path, modelo_usado="Groq"):
     doc.build(historia, onFirstPage=_dibujar_pie, onLaterPages=_dibujar_pie)
 
 
-def generar_pdf(xml_path, base):
+def generar_pdf(xml_path, base, objetivos=None):
+    """Genera el PDF con Groq. Devuelve la ruta del PDF o None si se omite/falla."""
     api_key = leer_api_key(base)
     if not api_key:
         print("[!] Sin clave de Groq (GROQ_API_KEY en claves.env o entorno). "
               "Se omite el PDF.")
-        return
+        return None
     try:
         import reportlab  # noqa: F401
     except ImportError:
         print("[!] Falta reportlab: sudo apt install python3-reportlab. "
               "Se omite el PDF.")
-        return
+        return None
 
     modelos = leer_modelos(base)
     print(f"\n[{datetime.now():%m-%d-%Y %H:%M:%S}] Enviando XML a Groq "
@@ -358,21 +498,19 @@ def generar_pdf(xml_path, base):
             raise RuntimeError("Groq devolvio una respuesta vacia")
 
         pdf_path = nombre_libre(Path(xml_path).with_suffix(".pdf"))
-        texto_a_pdf(parrafos, pdf_path, modelo_usado=modelo_usado)
+        texto_a_pdf(parrafos, pdf_path, modelo_usado=modelo_usado, objetivos=objetivos)
         dar_al_usuario(pdf_path)
         print(f"[+] PDF guardado:        {pdf_path}")
+        return pdf_path
     except Exception as e:
         print(f"[!] No se pudo generar el PDF: {e}")
+        return None
 
 
 # ----------------------------- NMAP + NUCLEI -----------------------------
 
-def buscar_plantillas_nuclei(cantidad):
-    """Busca plantillas .yaml en las carpetas habituales de nuclei-templates.
-
-    No usa 'nuclei -tl' porque lista miles de plantillas y, con sudo, puede
-    intentar descargar/actualizar y quedarse colgado.
-    """
+def buscar_carpeta_plantillas():
+    """Localiza nuclei-templates (la del usuario normal, ya que con sudo HOME es /root)."""
     candidatos = []
     try:
         candidatos.append(Path(usuario_real().pw_dir))
@@ -387,21 +525,47 @@ def buscar_plantillas_nuclei(cantidad):
         vistos.add(home)
         for nombre in ("nuclei-templates", ".local/nuclei-templates"):
             carpeta = home / nombre
-            if not carpeta.is_dir():
+            if carpeta.is_dir() and any(carpeta.rglob("*.yaml")):
+                return carpeta
+    return None
+
+
+def destinos_nuclei_desde_nmap(raiz):
+    """Construye los destinos de nuclei a partir de los puertos TCP abiertos que vio nmap."""
+    abiertos = {}   # (ip, puerto) -> (servicio, tunel)
+    for host in raiz.iter("host"):
+        ip = None
+        for a in host.findall("address"):
+            if a.get("addrtype") == "ipv4":
+                ip = a.get("addr")
+        if not ip:
+            continue
+        for p in host.iterfind("ports/port"):
+            if p.get("protocol") != "tcp":
                 continue
-            preferida = carpeta / "http" / "technologies"
-            origen = preferida if preferida.is_dir() else carpeta
-            plantillas = sorted(origen.rglob("*.yaml"))[:cantidad]
-            if plantillas:
-                return [str(p) for p in plantillas]
-    return []
+            est = p.find("state")
+            if est is None or est.get("state") != "open":
+                continue
+            srv = p.find("service")
+            nombre = (srv.get("name") if srv is not None else "") or ""
+            tunel = (srv.get("tunnel") if srv is not None else "") or ""
+            abiertos[(ip, int(p.get("portid")))] = (nombre, tunel)
+
+    destinos = []
+    for (ip, puerto), (nombre, tunel) in sorted(abiertos.items()):
+        if nombre.startswith("http") or puerto in PUERTOS_WEB:
+            https = tunel == "ssl" or nombre == "https" or puerto in (443, 8443)
+            destinos.append(f"{'https' if https else 'http'}://{ip}:{puerto}")
+        else:
+            destinos.append(f"{ip}:{puerto}")   # servicios no web (ssh, ftp, ...)
+    return destinos
 
 
-def agregar_nuclei_a_xml(raiz, tmp_dir):
-    """Ejecuta nuclei con 5 plantillas e incorpora sus resultados al XML principal."""
+def agregar_nuclei_a_xml(raiz, tmp_dir, objetivos):
+    """Ejecuta nuclei contra los puertos abiertos hallados por nmap e incorpora los resultados."""
     nuclei_elem = ET.SubElement(raiz, "nuclei_resultados", {
-        "objetivos": ",".join(TARGETS),
-        "cantidad_plantillas": str(NUCLEI_CANTIDAD_PLANTILLAS),
+        "objetivos": ",".join(objetivos.texto),
+        "etiquetas": NUCLEI_TAGS,
     })
 
     if shutil.which("nuclei") is None:
@@ -409,89 +573,109 @@ def agregar_nuclei_a_xml(raiz, tmp_dir):
         print("[!] nuclei no esta instalado; se omite este bloque en el XML.")
         return
 
-    plantillas = buscar_plantillas_nuclei(NUCLEI_CANTIDAD_PLANTILLAS)
-    if not plantillas:
+    carpeta = buscar_carpeta_plantillas()
+    if carpeta is None:
         nuclei_elem.set("estado", "sin_plantillas")
         print("[!] No se encontraron plantillas de nuclei. "
               "Ejecuta una vez (sin sudo): nuclei -update-templates")
         return
 
-    ET.SubElement(nuclei_elem, "plantillas_seleccionadas").text = "\n".join(plantillas)
+    destinos = destinos_nuclei_desde_nmap(raiz)
+    if destinos:
+        print(f"[i] Nuclei usara {len(destinos)} destino(s) con puertos abiertos segun nmap.")
+    else:
+        hosts = objetivos.hosts()
+        if hosts is None:
+            nuclei_elem.set("estado", "demasiados_hosts")
+            print(f"[!] Nmap no hallo puertos abiertos y el objetivo tiene {objetivos.total} "
+                  f"hosts; se omite nuclei.")
+            return
+        destinos = [f"http://{h}" for h in hosts]
+        print("[i] Nmap no hallo puertos abiertos; nuclei probara http en cada host.")
+    destinos = destinos[:NUCLEI_MAX_HOSTS]
 
-    for idx, target in enumerate(TARGETS, start=1):
-        objetivo_url = target if "://" in target else f"http://{target}"
-        target_jsonl = Path(tmp_dir) / f"nuclei_{idx}.jsonl"
+    ET.SubElement(nuclei_elem, "plantillas_carpeta").text = str(carpeta)
+    lista = Path(tmp_dir) / "nuclei_objetivos.txt"
+    lista.write_text("\n".join(destinos) + "\n", encoding="utf-8")
+    target_jsonl = Path(tmp_dir) / "nuclei.jsonl"
 
-        cmd = ["nuclei", "-u", objetivo_url]
-        for p in plantillas:
-            cmd += ["-t", p]
-        cmd += [*NUCLEI_EXTRA_ARGS, "-jsonl", "-o", str(target_jsonl)]
+    cmd = ["nuclei", "-l", str(lista), "-t", str(carpeta), "-tags", NUCLEI_TAGS,
+           *NUCLEI_EXTRA_ARGS, "-jsonl", "-o", str(target_jsonl)]
+    limite = NUCLEI_TIMEOUT_EJECUCION + 2 * len(destinos)
 
-        print(f"[{datetime.now():%m-%d-%Y %H:%M:%S}] Nuclei ({len(plantillas)} plantillas) sobre {objetivo_url}")
-        print("    " + " ".join(cmd), flush=True)
+    print(f"[{datetime.now():%m-%d-%Y %H:%M:%S}] Nuclei (tags: {NUCLEI_TAGS}) "
+          f"sobre {len(destinos)} destino(s), maximo {limite}s")
+    print("    " + " ".join(cmd), flush=True)
 
-        obj_elem = ET.SubElement(nuclei_elem, "objetivo", {
-            "entrada": target,
-            "url": objetivo_url,
-        })
+    obj_elem = ET.SubElement(nuclei_elem, "objetivo", {
+        "entrada": ",".join(objetivos.texto),
+        "destinos": str(len(destinos)),
+    })
+    ET.SubElement(obj_elem, "lista_destinos").text = "\n".join(destinos)
+
+    try:
+        obj_elem.set("codigo_salida", str(ejecutar_comando(cmd, timeout=limite)))
+    except subprocess.TimeoutExpired:
+        obj_elem.set("error", "timeout nuclei (resultados parciales)")
+        print(f"[!] nuclei supero {limite}s; se conservan los hallazgos obtenidos.")
+    except Exception as e:
+        obj_elem.set("error", str(e))
+        print(f"[!] Error ejecutando nuclei: {e}")
+
+    # Se leen los hallazgos siempre, incluso si hubo timeout (nuclei los escribe sobre la marcha)
+    lineas = []
+    if target_jsonl.is_file():
+        lineas = [ln.strip() for ln in target_jsonl.read_text(encoding="utf-8").splitlines()
+                  if ln.strip()]
+    obj_elem.set("hallazgos", str(len(lineas)))
+    print(f"[i] Nuclei: {len(lineas)} hallazgo(s).")
+    for ln in lineas:
+        h_elem = ET.SubElement(obj_elem, "hallazgo")
         try:
-            r = subprocess.run(cmd, timeout=NUCLEI_TIMEOUT_EJECUCION)
-            obj_elem.set("codigo_salida", str(r.returncode))
-            if target_jsonl.is_file():
-                lineas = [
-                    ln.strip() for ln in target_jsonl.read_text(encoding="utf-8").splitlines()
-                    if ln.strip()
-                ]
-                obj_elem.set("hallazgos", str(len(lineas)))
-                for ln in lineas:
-                    h_elem = ET.SubElement(obj_elem, "hallazgo")
-                    try:
-                        data = json.loads(ln)
-                        h_elem.set("template_id", str(data.get("template-id", "")))
-                        h_elem.set("severidad", str(data.get("info", {}).get("severity", "")))
-                        h_elem.set("nombre", str(data.get("info", {}).get("name", "")))
-                        h_elem.set("matched_at", str(data.get("matched-at", "")))
-                        ET.SubElement(h_elem, "raw_json").text = ln
-                    except Exception:
-                        ET.SubElement(h_elem, "raw_linea").text = ln
-            else:
-                obj_elem.set("hallazgos", "0")
-        except subprocess.TimeoutExpired:
-            obj_elem.set("error", "timeout nuclei")
-            print(f"[!] nuclei supero el tiempo limite en {objetivo_url}")
-        except Exception as e:
-            obj_elem.set("error", str(e))
-            print(f"[!] Error ejecutando nuclei en {objetivo_url}: {e}")
+            data = json.loads(ln)
+            h_elem.set("template_id", str(data.get("template-id", "")))
+            h_elem.set("severidad", str(data.get("info", {}).get("severity", "")))
+            h_elem.set("nombre", str(data.get("info", {}).get("name", "")))
+            h_elem.set("matched_at", str(data.get("matched-at", "")))
+            ET.SubElement(h_elem, "raw_json").text = ln
+        except Exception:
+            ET.SubElement(h_elem, "raw_linea").text = ln
 
 
-def ejecutar_todo(base):
-    if shutil.which("nmap") is None:
-        sys.exit("nmap no esta instalado: sudo apt install nmap")
-    if os.geteuid() != 0:
-        sys.exit("-O y -sU necesitan root. Ejecuta con: sudo python3 ScanReport.py")
+def ejecutar_todo(base, entradas, sin_pdf=False):
+    """Lanza todos los escaneos sobre 'entradas' (lista de IP / rango / red).
+
+    Devuelve (ruta_xml, ruta_pdf_o_None). Lanza ValueError si un objetivo no es
+    valido y RuntimeError si faltan requisitos.
+    """
+    objetivos = Objetivos(entradas)
+    comprobar_requisitos()
 
     crear_carpeta(base)
     ahora = datetime.now()
     raiz = ET.Element("resultados_escaneo", {
         "fecha": ahora.strftime("%m-%d-%Y"),
         "hora": ahora.strftime("%H:%M:%S"),
-        "objetivos": ",".join(TARGETS),
+        "objetivos": ",".join(objetivos.texto),
     })
+
+    print(f"[i] Objetivos: {', '.join(objetivos.texto)}  "
+          f"(nmap: {' '.join(objetivos.nmap)} | {objetivos.total} host(s))", flush=True)
 
     with tempfile.TemporaryDirectory() as tmp:
         for nombre, args, desc in COMANDOS:
             tmp_xml = Path(tmp) / f"{nombre}.xml"
-            cmd = ["nmap", *args, "-oX", str(tmp_xml), *TARGETS]
+            cmd = ["nmap", *args, "-oX", str(tmp_xml), *objetivos.nmap]
             print(f"[{datetime.now():%m-%d-%Y %H:%M:%S}] {desc}")
             print("    " + " ".join(cmd), flush=True)
 
             esc = ET.SubElement(raiz, "escaneo", {
                 "nombre": nombre, "descripcion": desc, "opciones": " ".join(args),
             })
-            r = subprocess.run(cmd)
-            if r.returncode != 0 or not tmp_xml.exists():
-                esc.set("error", f"nmap fallo (codigo {r.returncode})")
-                print(f"[!] nmap fallo (codigo {r.returncode})")
+            codigo = ejecutar_comando(cmd)
+            if codigo != 0 or not tmp_xml.exists():
+                esc.set("error", f"nmap fallo (codigo {codigo})")
+                print(f"[!] nmap fallo (codigo {codigo})")
                 continue
             try:
                 esc.append(ET.parse(tmp_xml).getroot())
@@ -500,7 +684,7 @@ def ejecutar_todo(base):
 
         # Nada de nuclei puede impedir que se genere el XML y el PDF
         try:
-            agregar_nuclei_a_xml(raiz, tmp)
+            agregar_nuclei_a_xml(raiz, tmp, objetivos)
         except Exception as e:
             print(f"[!] Nuclei fallo y se omite: {e}")
             ET.SubElement(raiz, "nuclei_resultados", {
@@ -513,24 +697,262 @@ def ejecutar_todo(base):
     dar_al_usuario(xml_path)
     print(f"\n[+] XML unificado guardado: {xml_path}")
 
-    if not NO_PDF:
-        generar_pdf(xml_path, base)
+    pdf_path = None
+    if not sin_pdf:
+        pdf_path = generar_pdf(xml_path, base, objetivos.texto)
+    return xml_path, pdf_path
 
 
-NO_PDF = False
+# ---------------------------------- GUI ----------------------------------
 
+class _ColaEscritor:
+    """Sustituye a sys.stdout para enviar los print() a la ventana."""
+
+    def __init__(self, cola):
+        self.cola = cola
+
+    def write(self, s):
+        if s:
+            self.cola.put(("log", s))
+        return len(s)
+
+    def flush(self):
+        pass
+
+
+def lanzar_gui(base, sin_pdf=False):
+    try:
+        import queue
+        import tkinter as tk
+        from tkinter import messagebox, ttk
+    except ImportError:
+        sys.exit("Falta tkinter: sudo apt install python3-tk")
+
+    try:
+        ventana = tk.Tk()
+    except tk.TclError as e:
+        sys.exit(f"No se pudo abrir la ventana ({e}).\n"
+                 f"Si usas sudo, prueba: sudo -E python3 ScanReport.py --graph")
+
+    # Paleta estilo JavaFX (Modena)
+    GRIS_FONDO = "#ececec"
+    GRIS_BORDE = "#b9b9b9"
+    AZUL = "#0096c9"
+    AZUL_OSCURO = "#007aa5"
+    CABECERA = "#1f2d3d"
+    TEXTO = "#222222"
+    ROJO = "#c0392b"
+    VERDE = "#1e8449"
+
+    ventana.title(f"{NOMBRE_HERRAMIENTA} - Nmap + Nuclei")
+    ventana.geometry("760x640")
+    ventana.minsize(640, 540)
+    ventana.configure(bg=GRIS_FONDO)
+
+    estilo = ttk.Style(ventana)
+    try:
+        estilo.theme_use("clam")
+    except tk.TclError:
+        pass
+    estilo.configure("TFrame", background=GRIS_FONDO)
+    estilo.configure("TLabelframe", background=GRIS_FONDO, bordercolor=GRIS_BORDE)
+    estilo.configure("TLabelframe.Label", background=GRIS_FONDO, foreground=TEXTO,
+                     font=("DejaVu Sans", 10, "bold"))
+    estilo.configure("TCheckbutton", background=GRIS_FONDO, foreground=TEXTO,
+                     font=("DejaVu Sans", 10))
+    estilo.configure("Horizontal.TProgressbar", troughcolor="#d5d5d5",
+                     background=AZUL, bordercolor=GRIS_BORDE)
+
+    # ---- Cabecera
+    cab = tk.Frame(ventana, bg=CABECERA)
+    cab.pack(fill="x")
+    tk.Label(cab, text=NOMBRE_HERRAMIENTA, bg=CABECERA, fg="white",
+             font=("DejaVu Sans", 18, "bold")).pack(anchor="w", padx=18, pady=(12, 0))
+    tk.Label(cab, text="Escaneo de red con Nmap + Nuclei e informe con IA", bg=CABECERA,
+             fg="#aab7c4", font=("DejaVu Sans", 9)).pack(anchor="w", padx=18, pady=(0, 12))
+
+    cuerpo = ttk.Frame(ventana, padding=(16, 12))
+    cuerpo.pack(fill="both", expand=True)
+
+    # ---- Formulario de objetivos
+    marco_obj = ttk.LabelFrame(cuerpo, text="Objetivos", padding=10)
+    marco_obj.pack(fill="x")
+
+    tk.Label(marco_obj, bg=GRIS_FONDO, fg="#555555", justify="left", anchor="w",
+             font=("DejaVu Sans", 9),
+             text="IP: 10.0.0.5     Rango: 10.0.0.1-10.0.0.50     Red: 10.0.0.0/24\n"
+                  "Puedes indicar varios separados por coma o en lineas distintas."
+             ).pack(fill="x", pady=(0, 6))
+
+    entrada = tk.Text(marco_obj, height=4, font=("DejaVu Sans Mono", 10), relief="solid",
+                      bd=1, highlightthickness=1, highlightbackground=GRIS_BORDE,
+                      highlightcolor=AZUL, wrap="word", fg=TEXTO)
+    entrada.pack(fill="x")
+    entrada.insert("1.0", ", ".join(TARGETS))
+
+    resumen = tk.Label(marco_obj, text="", bg=GRIS_FONDO, anchor="w",
+                       font=("DejaVu Sans", 9, "bold"))
+    resumen.pack(fill="x", pady=(6, 0))
+
+    var_pdf = tk.BooleanVar(value=not sin_pdf)
+    ttk.Checkbutton(cuerpo, text="Generar informe PDF con Groq", variable=var_pdf
+                    ).pack(anchor="w", pady=(10, 0))
+
+    # ---- Botones
+    fila = ttk.Frame(cuerpo)
+    fila.pack(fill="x", pady=10)
+
+    def boton(padre, texto, comando, primario=False):
+        return tk.Button(
+            padre, text=texto, command=comando, relief="flat", bd=0, cursor="hand2",
+            padx=18, pady=7, font=("DejaVu Sans", 10, "bold" if primario else "normal"),
+            bg=AZUL if primario else "#d9d9d9", fg="white" if primario else TEXTO,
+            activebackground=AZUL_OSCURO if primario else "#c8c8c8",
+            activeforeground="white" if primario else TEXTO,
+            disabledforeground="#eeeeee" if primario else "#888888")
+
+    # ---- Salida
+    marco_log = ttk.LabelFrame(cuerpo, text="Salida", padding=6)
+    marco_log.pack(fill="both", expand=True)
+    log = tk.Text(marco_log, height=12, bg="#fafafa", fg=TEXTO, relief="flat",
+                  font=("DejaVu Sans Mono", 9), state="disabled", wrap="word")
+    barra = ttk.Scrollbar(marco_log, orient="vertical", command=log.yview)
+    log.configure(yscrollcommand=barra.set)
+    barra.pack(side="right", fill="y")
+    log.pack(side="left", fill="both", expand=True)
+
+    # ---- Barra de estado
+    pie = tk.Frame(ventana, bg="#dcdcdc")
+    pie.pack(fill="x", side="bottom")
+    estado = tk.Label(pie, text="Listo", bg="#dcdcdc", fg=TEXTO, anchor="w",
+                      font=("DejaVu Sans", 9))
+    estado.pack(side="left", padx=12, pady=4)
+    progreso = ttk.Progressbar(pie, mode="indeterminate", length=140)
+    progreso.pack(side="right", padx=12, pady=4)
+    tk.Label(pie, text=f"Salida: {base}", bg="#dcdcdc", fg="#555555",
+             font=("DejaVu Sans", 8)).pack(side="right", padx=8)
+
+    cola = queue.Queue()
+
+    def escribir_log(texto):
+        log.configure(state="normal")
+        log.insert("end", texto)
+        log.see("end")
+        log.configure(state="disabled")
+
+    def validar():
+        """Devuelve (Objetivos, None) o (None, mensaje_de_error)."""
+        entradas = dividir_entradas(entrada.get("1.0", "end"))
+        try:
+            return Objetivos(entradas), None
+        except ValueError as e:
+            return None, str(e)
+
+    def actualizar_resumen(_evento=None):
+        obj, error = validar()
+        if error:
+            texto = "" if not dividir_entradas(entrada.get("1.0", "end")) else f"✖ {error}"
+            resumen.configure(text=texto or "✖ Indica al menos un objetivo", fg=ROJO)
+        else:
+            resumen.configure(
+                text=f"✔ {len(obj.texto)} entrada(s) · {obj.total} host(s) a escanear", fg=VERDE)
+
+    entrada.bind("<KeyRelease>", actualizar_resumen)
+
+    def trabajador(entradas, con_pdf):
+        antiguo = sys.stdout
+        sys.stdout = _ColaEscritor(cola)
+        try:
+            resultado = ejecutar_todo(base, entradas, sin_pdf=not con_pdf)
+            cola.put(("fin", resultado))
+        except Exception as e:
+            cola.put(("error", str(e)))
+        finally:
+            sys.stdout = antiguo
+
+    def iniciar():
+        obj, error = validar()
+        if error:
+            messagebox.showerror("Objetivo no valido", error)
+            return
+        try:
+            comprobar_requisitos()
+        except RuntimeError as e:
+            messagebox.showerror("Requisitos", str(e))
+            return
+        btn_iniciar.configure(state="disabled")
+        escribir_log(f"\n=== Nuevo escaneo: {', '.join(obj.texto)} ===\n")
+        estado.configure(text="Escaneando...")
+        progreso.start(12)
+        threading.Thread(target=trabajador, args=(list(obj.texto), var_pdf.get()),
+                         daemon=True).start()
+
+    def limpiar():
+        entrada.delete("1.0", "end")
+        log.configure(state="normal")
+        log.delete("1.0", "end")
+        log.configure(state="disabled")
+        estado.configure(text="Listo")
+        actualizar_resumen()
+
+    btn_iniciar = boton(fila, "Iniciar escaneo", iniciar, primario=True)
+    btn_iniciar.pack(side="left")
+    boton(fila, "Limpiar", limpiar).pack(side="left", padx=8)
+    boton(fila, "Salir", ventana.destroy).pack(side="right")
+
+    def sondear():
+        try:
+            while True:
+                tipo, dato = cola.get_nowait()
+                if tipo == "log":
+                    escribir_log(dato)
+                elif tipo == "fin":
+                    progreso.stop()
+                    btn_iniciar.configure(state="normal")
+                    estado.configure(text="Completado")
+                    xml_path, pdf_path = dato
+                    msg = f"XML: {xml_path}"
+                    if pdf_path:
+                        msg += f"\nPDF: {pdf_path}"
+                    messagebox.showinfo("Escaneo completado", msg)
+                elif tipo == "error":
+                    progreso.stop()
+                    btn_iniciar.configure(state="normal")
+                    estado.configure(text="Error")
+                    escribir_log(f"[!] {dato}\n")
+                    messagebox.showerror("Error", dato)
+        except queue.Empty:
+            pass
+        ventana.after(100, sondear)
+
+    actualizar_resumen()
+    sondear()
+    ventana.mainloop()
+
+
+# ---------------------------------- MAIN ----------------------------------
 
 def main():
-    global NO_PDF
     ap = argparse.ArgumentParser(description="ScanReport: escaneos nmap + nuclei automaticos (practica)")
     ap.add_argument("--dir", help="carpeta de salida (por defecto la carpeta ScanReport)")
     ap.add_argument("--sin-pdf", action="store_true",
                     help="solo genera el XML unificado, sin llamar a Groq")
-    ap.add_argument("--now", action="store_true", help="ejecuta los escaneos ahora")
+    ap.add_argument("--now", action="store_true",
+                    help="ejecuta los escaneos ahora contra los TARGETS definidos en el codigo")
+    ap.add_argument("--graph", action="store_true",
+                    help="abre la interfaz grafica para indicar los objetivos (IP, rango o red)")
     a = ap.parse_args()
 
-    NO_PDF = a.sin_pdf
-    ejecutar_todo(base_dir(a.dir))
+    base = base_dir(a.dir)
+
+    if a.graph:
+        lanzar_gui(base, sin_pdf=a.sin_pdf)
+        return
+
+    try:
+        ejecutar_todo(base, TARGETS, sin_pdf=a.sin_pdf)
+    except (ValueError, RuntimeError) as e:
+        sys.exit(str(e))
 
 
 if __name__ == "__main__":
