@@ -1,0 +1,8 @@
+/cron.log
+/ScanReport_*.xml
+/ScanReport_*.pdf
+
+/stuff/claves.env
+/stuff/.nuclei-cache/
+/stuff/.nuclei-config/
+/stuff/.uncover-config/
