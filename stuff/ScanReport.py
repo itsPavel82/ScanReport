@@ -50,9 +50,11 @@ TARGETS = ["10.0.205.172"]    # <-- objetivos para --now: IP, rango (a-b) o red 
 GROQ_URL = "https://api.groq.com/openai/v1/chat/completions"
 MODELOS_GROQ_DEFECTO = [
     "openai/gpt-oss-120b",
-    "llama-3.3-70b-versatile",
     "openai/gpt-oss-20b",
+    "llama-3.1-8b-instant",
 ]
+GROQ_MAX_CHARS = 9000            # tamano maximo del resumen enviado (limite free: 8000 tokens/min)
+GROQ_MAX_TOKENS_RESPUESTA = 3000
 MAX_REINTENTOS = 4
 
 # Los 5 comandos fijos de nmap
@@ -77,14 +79,14 @@ NUCLEI_EXTRA_ARGS = ["-timeout", "3", "-retries", "0", "-rate-limit", "200", "-c
                      "-duc",   # no comprobar actualizaciones
                      "-nc"]    # sin colores (limpio en la GUI)
 
-PROMPT = """Analiza este XML combinado de escaneos nmap y nuclei y devuelveme \
+PROMPT = """Analiza este resumen de los escaneos nmap y nuclei y devuelveme \
 unicamente parrafos en espanol explicando lo que has encontrado (puertos \
 abiertos, servicios, sistema operativo si aparece, hallazgos de nuclei si \
 existen y que significa en terminos sencillos). No uses listas ni tablas ni \
 bloques de codigo; escribe solo parrafos separados por una linea en blanco. \
-No inventes datos que no esten en el XML.
+No inventes datos que no esten en el resumen.
 
-XML:
+RESUMEN:
 """
 # --------------------------------------------------------------------------
 
@@ -308,6 +310,7 @@ def _llamar_groq(api_key, modelo, contenido):
             {"role": "user", "content": contenido},
         ],
         "temperature": 0.2,
+        "max_completion_tokens": GROQ_MAX_TOKENS_RESPUESTA,
     }).encode("utf-8")
 
     cabeceras = {
@@ -340,10 +343,106 @@ def _llamar_groq(api_key, modelo, contenido):
             raise
 
 
+SEVERIDAD_ORDEN = {"critical": 0, "high": 1, "medium": 2, "low": 3, "info": 4}
+
+
+def resumen_para_groq(xml_path):
+    """Condensa el XML unificado en un texto corto (hosts, puertos, SO y hallazgos agrupados)."""
+    raiz = ET.parse(xml_path).getroot()
+    L = [f"Fecha: {raiz.get('fecha')} {raiz.get('hora')}. Objetivos: {raiz.get('objetivos')}"]
+
+    # ---- nmap: se unifican los 5 escaneos por host
+    hosts = {}
+    for esc in raiz.findall("escaneo"):
+        if esc.get("error"):
+            L.append(f"Escaneo '{esc.get('nombre')}' con error: {esc.get('error')}")
+        for host in esc.iter("host"):
+            ip = next((a.get("addr") for a in host.findall("address")
+                       if a.get("addrtype") == "ipv4"), None)
+            if not ip:
+                continue
+            h = hosts.setdefault(ip, {"mac": "", "tcp": {}, "udp": {}, "os": []})
+            for a in host.findall("address"):
+                if a.get("addrtype") == "mac":
+                    h["mac"] = f"{a.get('addr')} ({a.get('vendor', '')})"
+            for p in host.iterfind("ports/port"):
+                est = p.find("state")
+                estado = est.get("state") if est is not None else ""
+                if estado not in ("open", "open|filtered"):
+                    continue
+                srv = p.find("service")
+                desc = ""
+                if srv is not None:
+                    desc = " ".join(x for x in (srv.get("name"), srv.get("product"),
+                                                srv.get("version")) if x)
+                destino = h["tcp"] if p.get("protocol") == "tcp" else h["udp"]
+                destino[int(p.get("portid"))] = (estado, desc)
+            for m in host.iterfind("os/osmatch"):
+                txt = f"{m.get('name')} ({m.get('accuracy')}%)"
+                if txt not in h["os"]:
+                    h["os"].append(txt)
+
+    for ip, h in hosts.items():
+        L.append(f"\nHost {ip} (activo)" + (f", MAC {h['mac']}" if h["mac"] else ""))
+        abiertos = [f"{pt}/{d or '?'}" for pt, (e, d) in sorted(h["tcp"].items()) if e == "open"]
+        L.append("Puertos TCP abiertos: " + (", ".join(abiertos) if abiertos else "ninguno"))
+        udp = [f"{pt}/{d or '?'} ({e})" for pt, (e, d) in sorted(h["udp"].items())]
+        if udp:
+            L.append("Puertos UDP abiertos o filtrados (no concluyente): " + ", ".join(udp))
+        L.append("Sistema operativo: " + ("; ".join(h["os"][:3]) if h["os"]
+                 else "nmap no pudo identificarlo con certeza"))
+
+    # ---- nuclei: hallazgos agrupados por plantilla y destino
+    nuclei = raiz.find("nuclei_resultados")
+    if nuclei is not None and nuclei.get("estado"):
+        L.append(f"\nNuclei no se ejecuto: {nuclei.get('estado')}")
+    grupos = {}
+    for h in raiz.iter("hallazgo"):
+        clave = (h.get("template_id"), h.get("matched_at"))
+        g = grupos.setdefault(clave, {"sev": (h.get("severidad") or "info").lower(),
+                                      "nombre": h.get("nombre") or h.get("template_id"),
+                                      "extra": [], "matchers": [], "desc": "", "cve": ""})
+        try:
+            d = json.loads(h.findtext("raw_json") or "{}")
+        except Exception:
+            d = {}
+        for e in d.get("extracted-results") or []:
+            if e not in g["extra"]:
+                g["extra"].append(e)
+        if d.get("matcher-name") and d["matcher-name"] not in g["matchers"]:
+            g["matchers"].append(d["matcher-name"])
+        g["desc"] = g["desc"] or d.get("description", "")
+        cve = d.get("cve-id")
+        if cve and not g["cve"]:
+            g["cve"] = ",".join(cve) if isinstance(cve, list) else str(cve)
+
+    if grupos:
+        L.append(f"\nHallazgos de nuclei ({len(grupos)} agrupados):")
+    ordenados = sorted(grupos.items(),
+                       key=lambda kv: (SEVERIDAD_ORDEN.get(kv[1]["sev"], 5), kv[0][0] or ""))
+    for (tid, donde), g in ordenados[:40]:
+        linea = f"- [{g['sev']}] {g['nombre']} ({tid}) en {donde}"
+        if g["cve"]:
+            linea += f" | {g['cve']}"
+        if g["extra"]:
+            linea += " | detalle: " + "; ".join(g["extra"])[:200]
+        if g["matchers"]:
+            linea += " | elementos: " + ", ".join(g["matchers"])[:200]
+        if g["desc"] and g["sev"] in ("critical", "high", "medium", "low"):
+            linea += " | " + " ".join(g["desc"].split())[:160]
+        L.append(linea)
+
+    texto = "\n".join(L)
+    if len(texto) > GROQ_MAX_CHARS:
+        texto = texto[:GROQ_MAX_CHARS] + "\n[resumen truncado por tamano]"
+    return texto
+
+
 def pedir_parrafos_a_groq(xml_path, api_key, modelos):
     """Envia el XML a Groq y devuelve los parrafos explicando los hallazgos."""
-    xml_texto = Path(xml_path).read_text(encoding="utf-8")
-    contenido = PROMPT + xml_texto
+    resumen = resumen_para_groq(xml_path)
+    contenido = PROMPT + resumen
+    print(f"    [i] Resumen para Groq: {len(resumen)} caracteres", flush=True)
 
     errores = []
     for modelo in modelos:
@@ -561,6 +660,31 @@ def destinos_nuclei_desde_nmap(raiz):
     return destinos
 
 
+def _aligerar_hallazgo(data):
+    """Deja solo los campos utiles de un hallazgo (sin peticion/respuesta, que pesan mucho)."""
+    info = data.get("info", {}) or {}
+    cls = info.get("classification") or {}
+
+    def corto(v, n):
+        return v.strip()[:n] if isinstance(v, str) else v
+
+    slim = {
+        "template-id": data.get("template-id", ""),
+        "name": info.get("name", ""),
+        "severity": info.get("severity", ""),
+        "description": corto(info.get("description") or "", 400),
+        "remediation": corto(info.get("remediation") or "", 300),
+        "cve-id": cls.get("cve-id"),
+        "cvss-score": cls.get("cvss-score"),
+        "type": data.get("type", ""),
+        "matched-at": data.get("matched-at", ""),
+        "matcher-name": data.get("matcher-name", ""),
+        "extracted-results": [str(x)[:200] for x in (data.get("extracted-results") or [])[:10]],
+    }
+    return json.dumps({k: v for k, v in slim.items() if v not in ("", None, [])},
+                      ensure_ascii=False)
+
+
 def agregar_nuclei_a_xml(raiz, tmp_dir, objetivos):
     """Ejecuta nuclei contra los puertos abiertos hallados por nmap e incorpora los resultados."""
     nuclei_elem = ET.SubElement(raiz, "nuclei_resultados", {
@@ -637,9 +761,9 @@ def agregar_nuclei_a_xml(raiz, tmp_dir, objetivos):
             h_elem.set("severidad", str(data.get("info", {}).get("severity", "")))
             h_elem.set("nombre", str(data.get("info", {}).get("name", "")))
             h_elem.set("matched_at", str(data.get("matched-at", "")))
-            ET.SubElement(h_elem, "raw_json").text = ln
+            ET.SubElement(h_elem, "raw_json").text = _aligerar_hallazgo(data)
         except Exception:
-            ET.SubElement(h_elem, "raw_linea").text = ln
+            ET.SubElement(h_elem, "raw_linea").text = ln[:500]
 
 
 def ejecutar_todo(base, entradas, sin_pdf=False):
