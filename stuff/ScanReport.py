@@ -6,6 +6,7 @@ Uso:
   sudo python3 ScanReport.py --now       # ejecuta nmap + nuclei contra TARGETS (definidos en el codigo)
   sudo python3 ScanReport.py --graph     # abre la interfaz grafica para indicar los objetivos
   sudo python3 ScanReport.py --sin-pdf   # solo genera el XML unificado (nmap + nuclei)
+  python3 ScanReport.py --pdf-de ARCHIVO.xml   # PDF desde un XML ya generado, sin escanear
 
 Formatos de objetivo admitidos (en el codigo o en la GUI):
   IP:     10.0.205.172
@@ -89,6 +90,41 @@ No inventes datos que no esten en el resumen.
 RESUMEN:
 """
 # --------------------------------------------------------------------------
+
+BANNER = r"""
+                                                                    
+                                    .:::                                        
+                            -=+*****=-::                                        
+                        +***-.         ..                                       
+                      **:    -*******************+.                             
+                 =**.   :*********+-       .+*********:.                        
+              :**=  .=****= +**+.              =***.-+***+:                     
+            :**.  -***+:  :**+.                  =**-  .-***+.                  
+               :***+:    .**=         .:-         :**=     =***=                
+             :***-      .**+       +***:=**+:      :**.      .***=              
+           -***:        -**       ...... +*=--      +**         =**+.           
+         :***:          -**      -**+      +**      +**           =**+          
+          =**+          -**      -*-+:    ****      +**          =**+           
+            =**+.       -**:      :=**:+****+      .+*+       .+**+.            
+              -***:      **+.      .=**-=*+:       =**      .+**+               
+                -+**+.    +**.                    +**:   .=***-  :.             
+                   -***+:  +**=                 -**+. .=***=.  =**.             
+                      -****+=***+.            =***=+****+.  :**+.               
+                          =**********+=--+***********.     ++.                  
+                               :++***********++=.    :***:                      
+                                              ..-***+=                          
+                                      .*******==-      
+"""
+# --------------------------------------------------------------------------
+
+
+def mostrar_banner():
+    """Muestra el logo en la terminal (en rojo si la terminal admite colores)."""
+    arte = BANNER.strip("\n")
+    if sys.stdout.isatty():
+        arte = f"\033[31m{arte}\033[0m"
+    print(arte)
+    print()
 
 
 # ------------------------------ OBJETIVOS ---------------------------------
@@ -453,7 +489,7 @@ def pedir_parrafos_a_groq(xml_path, api_key, modelos):
                 return texto, modelo
             raise RuntimeError("Respuesta vacia")
         except Exception as e:
-            print(f"[!] Fallo con {modelo}: {e}", flush=True)
+            print(f"[!] Fallo con {modelo}: {str(e)[:200]}", flush=True)
             errores.append(f"{modelo}: {e}")
 
     raise RuntimeError("Ningun modelo de Groq respondio: " + " | ".join(errores))
@@ -592,9 +628,14 @@ def generar_pdf(xml_path, base, objetivos=None):
     print(f"\n[{datetime.now():%m-%d-%Y %H:%M:%S}] Enviando XML a Groq "
           f"(modelos: {', '.join(modelos)})...", flush=True)
     try:
-        parrafos, modelo_usado = pedir_parrafos_a_groq(xml_path, api_key, modelos)
-        if not parrafos:
-            raise RuntimeError("Groq devolvio una respuesta vacia")
+        try:
+            parrafos, modelo_usado = pedir_parrafos_a_groq(xml_path, api_key, modelos)
+        except Exception as e:
+            print(f"[!] Groq no respondio ({str(e)[:200]}).\n"
+                  f"    Se genera el PDF con el resumen local (sin IA).", flush=True)
+            parrafos = "\n\n".join(l for l in resumen_para_groq(xml_path).splitlines()
+                                   if l.strip())
+            modelo_usado = "Resumen local (sin IA)"
 
         pdf_path = nombre_libre(Path(xml_path).with_suffix(".pdf"))
         texto_a_pdf(parrafos, pdf_path, modelo_usado=modelo_usado, objetivos=objetivos)
@@ -844,6 +885,40 @@ class _ColaEscritor:
         pass
 
 
+def buscar_logo(base):
+    """Busca assets/logo1_ScanReport.* junto al script o en la carpeta del proyecto."""
+    aqui = Path(__file__).resolve().parent
+    for carpeta in (aqui, aqui.parent, Path(base), Path(base) / "stuff"):
+        assets = carpeta / "assets"
+        if assets.is_dir():
+            for f in sorted(assets.iterdir()):
+                if f.is_file() and f.stem.lower() == "logo2_scanreport":
+                    return f
+    return None
+
+
+def cargar_logo(tk, ruta, alto):
+    """Carga el logo escalado a 'alto' px. Usa Pillow si esta; si no, el PNG nativo de Tk."""
+    if ruta is None:
+        return None
+    try:
+        from PIL import Image, ImageTk
+        img = Image.open(ruta).convert("RGBA")
+        ancho = max(1, round(img.width * alto / img.height))
+        remuestreo = getattr(Image, "Resampling", Image).LANCZOS
+        return ImageTk.PhotoImage(img.resize((ancho, alto), remuestreo))
+    except ImportError:
+        pass
+    except Exception:
+        return None
+    try:
+        foto = tk.PhotoImage(file=str(ruta))
+        factor = max(1, round(foto.height() / alto))
+        return foto.subsample(factor, factor) if factor > 1 else foto
+    except Exception:
+        return None
+
+
 def lanzar_gui(base, sin_pdf=False):
     try:
         import queue
@@ -861,9 +936,8 @@ def lanzar_gui(base, sin_pdf=False):
     # Paleta estilo JavaFX (Modena)
     GRIS_FONDO = "#ececec"
     GRIS_BORDE = "#b9b9b9"
-    AZUL = "#0096c9"
-    AZUL_OSCURO = "#007aa5"
-    CABECERA = "#1f2d3d"
+    ACENTO = "#d92927"
+    ACENTO_OSCURO = "#b81f1d"
     TEXTO = "#222222"
     ROJO = "#c0392b"
     VERDE = "#1e8449"
@@ -885,15 +959,31 @@ def lanzar_gui(base, sin_pdf=False):
     estilo.configure("TCheckbutton", background=GRIS_FONDO, foreground=TEXTO,
                      font=("DejaVu Sans", 10))
     estilo.configure("Horizontal.TProgressbar", troughcolor="#d5d5d5",
-                     background=AZUL, bordercolor=GRIS_BORDE)
+                     background=ACENTO, bordercolor=GRIS_BORDE)
 
     # ---- Cabecera
-    cab = tk.Frame(ventana, bg=CABECERA)
+    ruta_logo = buscar_logo(base)
+    logo = cargar_logo(tk, ruta_logo, 56)
+    if logo is None:
+        print("[i] Logo no cargado (se busca assets/logo1_ScanReport.png; para otros formatos "
+              "instala: sudo apt install python3-pil.imagetk)")
+
+    cab = tk.Frame(ventana, bg="white")   # el logo tiene fondo blanco
     cab.pack(fill="x")
-    tk.Label(cab, text=NOMBRE_HERRAMIENTA, bg=CABECERA, fg="white",
-             font=("DejaVu Sans", 18, "bold")).pack(anchor="w", padx=18, pady=(12, 0))
-    tk.Label(cab, text="Escaneo de red con Nmap + Nuclei e informe con IA", bg=CABECERA,
-             fg="#aab7c4", font=("DejaVu Sans", 9)).pack(anchor="w", padx=18, pady=(0, 12))
+    if logo:
+        ventana.logo_img = logo           # evita que el recolector de basura lo borre
+        tk.Label(cab, image=logo, bg="white", bd=0).pack(side="left", padx=(16, 6), pady=8)
+        try:
+            ventana.iconphoto(True, logo)
+        except tk.TclError:
+            pass
+    titulos = tk.Frame(cab, bg="white")
+    titulos.pack(side="left", padx=(0 if logo else 18, 0), pady=8)
+    tk.Label(titulos, text=NOMBRE_HERRAMIENTA, bg="white", fg=ACENTO,
+             font=("DejaVu Sans", 20, "bold")).pack(anchor="w")
+    tk.Label(titulos, text="Escaneo de red con Nmap + Nuclei e informe con IA", bg="white",
+             fg="#666666", font=("DejaVu Sans", 9)).pack(anchor="w")
+    tk.Frame(ventana, bg=GRIS_BORDE, height=1).pack(fill="x")   # linea separadora
 
     cuerpo = ttk.Frame(ventana, padding=(16, 12))
     cuerpo.pack(fill="both", expand=True)
@@ -910,7 +1000,7 @@ def lanzar_gui(base, sin_pdf=False):
 
     entrada = tk.Text(marco_obj, height=4, font=("DejaVu Sans Mono", 10), relief="solid",
                       bd=1, highlightthickness=1, highlightbackground=GRIS_BORDE,
-                      highlightcolor=AZUL, wrap="word", fg=TEXTO)
+                      highlightcolor=ACENTO, wrap="word", fg=TEXTO)
     entrada.pack(fill="x")
     entrada.insert("1.0", ", ".join(TARGETS))
 
@@ -930,8 +1020,8 @@ def lanzar_gui(base, sin_pdf=False):
         return tk.Button(
             padre, text=texto, command=comando, relief="flat", bd=0, cursor="hand2",
             padx=18, pady=7, font=("DejaVu Sans", 10, "bold" if primario else "normal"),
-            bg=AZUL if primario else "#d9d9d9", fg="white" if primario else TEXTO,
-            activebackground=AZUL_OSCURO if primario else "#c8c8c8",
+            bg=ACENTO if primario else "#d9d9d9", fg="white" if primario else TEXTO,
+            activebackground=ACENTO_OSCURO if primario else "#c8c8c8",
             activeforeground="white" if primario else TEXTO,
             disabledforeground="#eeeeee" if primario else "#888888")
 
@@ -1063,11 +1153,23 @@ def main():
                     help="solo genera el XML unificado, sin llamar a Groq")
     ap.add_argument("--now", action="store_true",
                     help="ejecuta los escaneos ahora contra los TARGETS definidos en el codigo")
+    ap.add_argument("--pdf-de", metavar="XML",
+                    help="genera el PDF a partir de un XML ya existente, sin volver a escanear")
     ap.add_argument("--graph", action="store_true",
                     help="abre la interfaz grafica para indicar los objetivos (IP, rango o red)")
     a = ap.parse_args()
 
     base = base_dir(a.dir)
+
+    if a.pdf_de:
+        xml = Path(a.pdf_de)
+        if not xml.is_file():
+            sys.exit(f"No existe el XML: {xml}")
+        objetivos = [o for o in (ET.parse(xml).getroot().get("objetivos") or "").split(",") if o]
+        generar_pdf(xml, base, objetivos or None)
+        return
+
+    mostrar_banner()
 
     if a.graph:
         lanzar_gui(base, sin_pdf=a.sin_pdf)
