@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/logo1_ScanReport.png" alt="ScanReport" width="180">
+  <img src="assets/logo1_ScanReport.png" alt="ScanReport" width="400">
 </p>
 
 <h1 align="center">ScanReport</h1>
@@ -29,7 +29,7 @@ flowchart LR
 ## Interfaz
 
 <p align="center">
-  <img src="assets/fotoInerfaz.png" alt="Interfaz de ScanReport" width="650">
+  <img src="assets/fotoGUI.png" alt="Interfaz de ScanReport" width="650">
 </p>
 
 ## Instalación
@@ -45,8 +45,6 @@ sudo apt install nmap nuclei python3-tk python3-reportlab python3-pil.imagetk
 nuclei -update-templates
 ```
 
-> `python3-tk` es para la interfaz gráfica, `python3-reportlab` para el PDF y `python3-pil.imagetk` solo para mostrar el logo en otros formatos distintos de PNG.
-
 ## Configurar la clave de Groq (`claves.env`)
 
 El informe con IA necesita una clave gratuita de [console.groq.com](https://console.groq.com/keys).
@@ -54,15 +52,7 @@ Crea un archivo **`stuff/claves.env`** (en la misma carpeta que `ScanReport.py`)
 
 ```env
 GROQ_API_KEY=pega_aqui_tu_clave
-# Opcional: modelos a probar, en orden
-# GROQ_MODEL=openai/gpt-oss-120b,openai/gpt-oss-20b
 ```
-
-> ⚠️ **No subas nunca `claves.env` a GitHub.** Contiene tu clave privada. Añádelo al `.gitignore`:
-> ```bash
-> echo -e "claves.env\n*.xml\n*.pdf" >> .gitignore   # desde la raíz del proyecto
-> ```
-> Si por error se llegó a subir, **revoca la clave y crea otra** en Groq: borrar el archivo después no la elimina del historial.
 
 Sin clave, el script funciona igualmente pero omite el PDF.
 
