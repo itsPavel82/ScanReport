@@ -6,3 +6,6 @@
 /stuff/.nuclei-cache/
 /stuff/.nuclei-config/
 /stuff/.uncover-config/
+claves.env
+*.xml
+*.pdf
